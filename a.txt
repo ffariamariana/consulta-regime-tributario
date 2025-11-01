@@ -1,0 +1,221 @@
+# -*- coding: utf-8 -*-
+# Python 3
+import os
+import re
+import sys
+import tkinter as tk
+from tkinter import filedialog, messagebox
+from datetime import datetime, date
+
+# ===== Parâmetros =====
+COLUNA_CAIXA_1B = 36
+LINHAS_ABAIXO = 5           # remove a linha "CAIXA" + 5 abaixo (total 6)
+LARGURA_COPIA = 20          # preencher pos. 1..20 quando vazias
+CODIGOS_VALIDOS = {"1288", "3101", "1292", "3702"}
+
+# Campos fixos (1-based, inclusivo)
+CAMPOS = [
+    ("PROD",      1,   5),
+    ("CONTA",     7,   20),
+    ("DESCRICAO", 22,  32),
+    ("ULT MOV",   33,  43),
+    ("NR DOC",    44,  53),
+    ("DEBITO",    74,  93),
+    ("CREDITO",   94,  113),
+    ("SD ATUAL",  114, 132),
+]
+HEADER = [c[0] for c in CAMPOS]
+
+# ===== Helpers =====
+def separar_core_e_newline(linha: str):
+    if linha.endswith("\r\n"): return linha[:-2], "\r\n"
+    if linha.endswith("\n") or linha.endswith("\r"): return linha[:-1], linha[-1]
+    return linha, ""
+
+def ler_linhas(caminho):
+    for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            with open(caminho, "r", encoding=enc, newline="") as f:
+                return f.readlines(), enc
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeDecodeError("utf-8/latin-1", b"", 0, 1, "Falha para decodificar")
+
+def montar_regex_caixa(coluna_1b: int):
+    pad = max(0, coluna_1b - 1)
+    letras_espacadas = r"\s*".join(list("CAIXA"))  # casa "C A I X A"
+    return re.compile(rf"^.{{{pad}}}(?:CAIXA|{letras_espacadas})", re.IGNORECASE)
+
+def pegar_faixa_1based(s: str, ini_1b: int, fim_1b: int) -> str:
+    s = s.expandtabs(8)  # fixa colunas se houver TAB
+    ini0 = max(0, ini_1b - 1)
+    fim0_excl = max(ini0, fim_1b)
+    if len(s) < fim0_excl: s += " " * (fim0_excl - len(s))
+    return s[ini0:fim0_excl]
+
+def preencher_primeiros_20(core_atual: str, core_prev: str) -> str:
+    if core_atual[:LARGURA_COPIA].strip() == "":
+        header_prev = (core_prev + " " * LARGURA_COPIA)[:LARGURA_COPIA]
+        if len(core_atual) < LARGURA_COPIA:
+            core_atual += " " * (LARGURA_COPIA - len(core_atual))
+        core_atual = header_prev + core_atual[LARGURA_COPIA:]
+    return core_atual
+
+def to_number_2casas(txt: str):
+    """'1.234,56' ou '1234.56' -> float(2 casas). Vazio -> None."""
+    t = re.sub(r"[^\d,.\-]", "", txt.strip())
+    if not t: return None
+    if "," in t: t = t.replace(".", "").replace(",", ".")
+    try: return round(float(t), 2)
+    except ValueError: return None
+
+def parse_data_br(s: str):
+    s = s.strip()
+    if not s: return None
+    for fmt in ("%d/%m/%Y", "%d/%m/%y"):
+        try: return datetime.strptime(s, fmt).date()
+        except ValueError: pass
+    return None
+
+def fmt_num_br(n):
+    if n is None: return ""
+    return f"{n:.2f}".replace(".", ",")
+
+def fmt_data_br(v):
+    if isinstance(v, date): return v.strftime("%d/%m/%Y")
+    return (v or "").strip()
+
+# ===== Main =====
+def main():
+    try:
+        from openpyxl import Workbook
+    except ImportError:
+        messagebox.showerror("Dependência ausente", "Instale: pip install openpyxl")
+        sys.exit(1)
+
+    root = tk.Tk(); root.withdraw()
+    caminho = filedialog.askopenfilename(
+        title="Selecione o arquivo TXT",
+        filetypes=[("Arquivos de texto", "*.txt"), ("Todos os arquivos", "*.*")]
+    )
+    if not caminho:
+        print("Operação cancelada.")
+        return
+
+    try:
+        linhas, _enc = ler_linhas(caminho)
+    except Exception as e:
+        messagebox.showerror("Erro ao ler", f"Não consegui ler o arquivo:\n{e}")
+        return
+
+    rx_caixa = montar_regex_caixa(COLUNA_CAIXA_1B)
+
+    # 1) Remover "CAIXA" na coluna 36 + 5 abaixo
+    i, n = 0, len(linhas)
+    filtradas, linhas_removidas_caixa = [], 0
+    while i < n:
+        core, _ = separar_core_e_newline(linhas[i])
+        core_match = core.expandtabs(8)
+        if len(core_match) < COLUNA_CAIXA_1B: core_match = core_match.ljust(COLUNA_CAIXA_1B)
+        if rx_caixa.match(core_match):
+            linhas_removidas_caixa += 1 + LINHAS_ABAIXO
+            i += 1 + LINHAS_ABAIXO
+            continue
+        filtradas.append(linhas[i]); i += 1
+
+    # 2) Preencher pos. 1..20 vazias com a linha de cima
+    pos20_preenchidas, preenchidas = 0, []
+    for idx, linha in enumerate(filtradas):
+        core, nl = separar_core_e_newline(linha)
+        if idx > 0:
+            prev_core, _ = separar_core_e_newline(preenchidas[-1])
+            if core[:LARGURA_COPIA].strip() == "":
+                core = preencher_primeiros_20(core, prev_core); pos20_preenchidas += 1
+        preenchidas.append(core + nl)
+
+    # 3) Filtrar por PROD (pos. 1..5) após o preenchimento
+    apos_codigo, linhas_removidas_codigo = [], 0
+    for linha in preenchidas:
+        core, nl = separar_core_e_newline(linha)
+        prod = pegar_faixa_1based(core, 1, 5).strip()
+        if prod in CODIGOS_VALIDOS: apos_codigo.append(core + nl)
+        else: linhas_removidas_codigo += 1
+
+    # 4) Extrair → data/numéricos → excluir débito&crédito vazios
+    registros, removidas_debcred = [], 0
+    for linha in apos_codigo:
+        core, _nl = separar_core_e_newline(linha)
+        campos = [pegar_faixa_1based(core, i, f).strip() for (_nome, i, f) in CAMPOS]
+        reg = dict(zip(HEADER, campos))
+
+        ult_mov_txt = reg["ULT MOV"].replace(".", "/")
+        ult_mov_date = parse_data_br(ult_mov_txt)
+        ult_mov_val = ult_mov_date if ult_mov_date else ult_mov_txt
+
+        if reg["DEBITO"] == "" and reg["CREDITO"] == "":
+            removidas_debcred += 1
+            continue
+
+        deb = to_number_2casas(reg["DEBITO"])
+        cre = to_number_2casas(reg["CREDITO"])
+        sda = to_number_2casas(reg["SD ATUAL"])
+
+        registros.append([reg["PROD"], reg["CONTA"], reg["DESCRICAO"],
+                          ult_mov_val, reg["NR DOC"], deb, cre, sda])
+
+    # === XLSX ===
+    wb = Workbook(); ws = wb.active; ws.title = "Dados"
+    ws.append(HEADER)
+    for row in registros: ws.append(row)
+    for cell in ws["D"][1:]:
+        if isinstance(cell.value, date): cell.number_format = "dd/mm/yyyy"
+    for col in ("F", "G", "H"):
+        for cell in ws[col][1:]: cell.number_format = "0.00"
+    ws.freeze_panes = "A2"
+
+    base, _ext = os.path.splitext(caminho)
+    saida_xlsx = f"{base}_filtrado.xlsx"
+    try:
+        wb.save(saida_xlsx)
+    except Exception as e:
+        messagebox.showerror("Erro ao salvar", f"Não consegui salvar o XLSX:\n{e}")
+        return
+
+    # === TXT (CSV com ;) ===
+    saida_txt = f"{base}_filtrado.txt"
+    try:
+        with open(saida_txt, "w", encoding="utf-8", newline="") as f:
+            f.write(";".join(HEADER) + "\n")
+            for (prod, conta, desc, ultmov, nrdoc, deb, cre, sda) in registros:
+                linha_txt = [
+                    prod,
+                    conta,
+                    desc,
+                    fmt_data_br(ultmov),
+                    nrdoc,
+                    fmt_num_br(deb),
+                    fmt_num_br(cre),
+                    fmt_num_br(sda),
+                ]
+                f.write(";".join(linha_txt) + "\n")
+    except Exception as e:
+        messagebox.showerror("Erro ao salvar", f"Não consegui salvar o TXT:\n{e}")
+        return
+
+    messagebox.showinfo(
+        "Pronto!",
+        "Arquivos gerados:\n{}\n{}\n\n"
+        "Removidas por 'CAIXA + 5': {}\n"
+        "Linhas c/ 1..20 preenchidas: {}\n"
+        "Removidas por PROD (fora do conjunto): {}\n"
+        "Removidas por DEBITO & CREDITO vazios: {}\n"
+        "Total exportado: {}".format(
+            saida_xlsx, saida_txt, linhas_removidas_caixa, pos20_preenchidas,
+            linhas_removidas_codigo, removidas_debcred, len(registros)
+        )
+    )
+
+if __name__ == "__main__":
+    try: main()
+    except Exception as e:
+        messagebox.showerror("Erro inesperado", str(e)); sys.exit(1)

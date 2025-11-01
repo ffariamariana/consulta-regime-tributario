@@ -1,0 +1,29 @@
+# Ambientes Virtuais
+.venv/
+venv/
+env/
+
+# Cache e artefatos do Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Arquivos de IDE
+.vscode/
+.idea/
+
+# Arquivos de Sistema (macOS e Windows)
+.DS_Store
+Thumbs.db
+
+# --- Específico deste Projeto ---
+
+# Ignora TODOS os arquivos de dados de entrada e saída...
+*.csv
+*.xls
+*.xlsx
+
+# ...EXCETO os arquivos de exemplo para teste rápido.
+!exemplo_entrada.xlsx
+!exemplo_dados.csv
